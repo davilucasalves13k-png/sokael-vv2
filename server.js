@@ -1,49 +1,62 @@
 import express from 'express';
 import cors from 'cors';
-import { Resend } from 'resend';
-import twilio from 'twilio';
 
 const app = express();
 app.use(cors());
 app.use(express.json({ limit: '10mb' }));
 
-const resend = new Resend(process.env.RESEND_API_KEY);
-const twilioClient = twilio(process.env.TWILIO_ACCOUNT_SID, process.env.TWILIO_AUTH_TOKEN);
+console.log('Sonami iniciando...');
 
 app.get('/', (req, res) => {
   res.json({ ok: true, servico: 'Sonami Verify rodando' });
 });
 
-// 1. E-MAIL - Resend
+// 1. E-MAIL - Resend via fetch, sem SDK pesado
 app.post('/api/verity/send-email', async (req, res) => {
   const { email, codigo, tipo } = req.body;
 
-  let assunto = 'Seu código Sonami';
+  if (!process.env.RESEND_API_KEY) {
+    return res.json({ ok: false, erro: 'RESEND_API_KEY não configurada no Render' });
+  }
+
+  let subject = 'Seu código Sonami';
   let texto = `Seu código de verificação Sonami é: ${codigo}`;
 
   if (tipo === 'aprovado') {
-    assunto = 'Você foi aprovado na Sonami';
+    subject = 'Você foi aprovado na Sonami';
     texto = 'Parabéns! Você ganhou o selo verde no Sokael.';
   }
   if (tipo === 'reprovado') {
-    assunto = 'Verificação Sonami';
+    subject = 'Verificação Sonami';
     texto = 'Seu pedido foi reprovado pela moderação.';
   }
   if (tipo === 'travado') {
-    assunto = 'Verificação bloqueada por 2 horas';
+    subject = 'Verificação bloqueada por 2 horas';
     texto = 'Você errou 2 vezes. Volte em 2 horas.';
   }
 
   try {
-    await resend.emails.send({
-      from: 'Sonami <onboarding@resend.dev>',
-      to: email,
-      subject: assunto,
-      html: `<h1 style="color:#D90429">Sonami</h1><p>${texto}</p>`
+    const r = await fetch('https://api.resend.com/emails', {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Bearer ' + process.env.RESEND_API_KEY,
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({
+        from: 'Sonami <onboarding@resend.dev>',
+        to: [email],
+        subject: subject,
+        html: `<h1 style="color:#D90429">Sonami</h1><p>${texto}</p>`
+      })
     });
+    const data = await r.json();
+    if (!r.ok) {
+      console.log('Erro Resend:', data);
+      return res.json({ ok: false, erro: 'Falha Resend' });
+    }
     res.json({ ok: true });
   } catch (e) {
-    console.log('Erro Resend:', e);
+    console.log('Erro Resend:', e.message);
     res.json({ ok: false, erro: 'Falha ao enviar e-mail' });
   }
 });
@@ -54,6 +67,9 @@ app.post('/api/verity/face-check', async (req, res) => {
 
   if (!foto_frente || !foto_lado || !foto_outro) {
     return res.json({ humano: false, motivo: 'Faltam fotos' });
+  }
+  if (!process.env.FACEPP_API_KEY || !process.env.FACEPP_API_SECRET) {
+    return res.json({ humano: false, motivo: 'Face++ não configurado no Render' });
   }
 
   try {
@@ -93,41 +109,57 @@ app.post('/api/verity/face-check', async (req, res) => {
       face_token: f1.faces[0].face_token
     });
   } catch (e) {
-    console.log('Erro Face++:', e);
+    console.log('Erro Face++:', e.message);
     res.json({ humano: false, motivo: 'Erro na verificação de rosto' });
   }
 });
 
-// 3. SMS + WHATSAPP - Twilio
+// 3. SMS + WHATSAPP - Twilio via fetch, sem SDK pesado
 app.post('/api/verity/send-sms', async (req, res) => {
   const { telefone, codigo, canal } = req.body;
-  // telefone tem que vir assim: +5561999999999
-  // canal: 'sms' ou 'whatsapp'
+
+  if (!process.env.TWILIO_ACCOUNT_SID || !process.env.TWILIO_AUTH_TOKEN) {
+    return res.json({ ok: false, erro: 'Twilio ainda não configurado no Render, servidor segue rodando' });
+  }
 
   const mensagem = `Seu código Sonami é: ${codigo}. Não compartilhe com ninguém.`;
+  const auth = Buffer.from(process.env.TWILIO_ACCOUNT_SID + ':' + process.env.TWILIO_AUTH_TOKEN).toString('base64');
+
+  let from = process.env.TWILIO_PHONE_NUMBER;
+  let to = telefone;
+
+  if (canal === 'whatsapp') {
+    from = 'whatsapp:' + process.env.TWILIO_WHATSAPP_NUMBER;
+    to = 'whatsapp:' + telefone;
+  }
 
   try {
-    if (canal === 'whatsapp') {
-      await twilioClient.messages.create({
-        from: 'whatsapp:' + process.env.TWILIO_WHATSAPP_NUMBER,
-        to: 'whatsapp:' + telefone,
-        body: mensagem
-      });
-    } else {
-      await twilioClient.messages.create({
-        from: process.env.TWILIO_PHONE_NUMBER,
-        to: telefone,
-        body: mensagem
-      });
+    const form = new URLSearchParams();
+    form.append('From', from);
+    form.append('To', to);
+    form.append('Body', mensagem);
+
+    const r = await fetch(`https://api.twilio.com/2010-04-01/Accounts/${process.env.TWILIO_ACCOUNT_SID}/Messages.json`, {
+      method: 'POST',
+      headers: {
+        'Authorization': 'Basic ' + auth,
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: form
+    });
+    const data = await r.json();
+    if (!r.ok) {
+      console.log('Erro Twilio:', data);
+      return res.json({ ok: false, erro: 'Falha Twilio' });
     }
     res.json({ ok: true });
   } catch (e) {
-    console.log('Erro Twilio:', e);
+    console.log('Erro Twilio:', e.message);
     res.json({ ok: false, erro: 'Falha ao enviar SMS/WhatsApp' });
   }
 });
 
-const PORT = process.env.PORT || 3000;
+const PORT = process.env.PORT || 10000;
 app.listen(PORT, () => {
   console.log('Sonami Verify rodando na porta ' + PORT);
 });
